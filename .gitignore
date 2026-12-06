@@ -1,0 +1,5 @@
+# Build output and local runtime data are not part of the release archive.
+Data/
+runtime/
+*.log
+*.tmp
