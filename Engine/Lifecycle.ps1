@@ -1,3 +1,66 @@
+function InstallationSpacePlan($seed,[string]$data,[string]$ro,[long]$sourceSize){
+ # Conservative working budget: candidates, rollback copies and compression scratch.
+ $sum=[long]0;$largest=[long]0
+ foreach($s in $seed){$sum+=[long]$s.Size;$largest=[math]::Max($largest,[long]$s.Size)}
+ @([pscustomobject]@{Path=$data;Bytes=3*$sum+2*$sourceSize+256MB;Purpose='сборка и временные файлы'},
+   [pscustomobject]@{Path=$ro;Bytes=$sum+$largest+128MB;Purpose='оригиналы и безопасная замена'})
+}
+function AssertInstallationSpace($plan){
+ if(-not ('MghPreflightDisk' -as [type])){
+  Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class MghPreflightDisk {
+ [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+ static extern bool GetVolumePathName(string path,System.Text.StringBuilder volume,uint length);
+ [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+ static extern bool GetVolumeNameForVolumeMountPoint(string path,System.Text.StringBuilder name,uint length);
+ public static string Volume(string path) {
+  var mount=new System.Text.StringBuilder(32768);var name=new System.Text.StringBuilder(32768);
+  if(!GetVolumePathName(path,mount,32768)||!GetVolumeNameForVolumeMountPoint(mount.ToString(),name,32768))throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+  return name.ToString();
+ }
+ [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+ public static extern bool GetDiskFreeSpaceEx(string path,out ulong available,out ulong total,out ulong free);
+ [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+ static extern IntPtr CreateFile(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template);
+ [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+ public static void CheckReplacement(string path) {
+  var h=CreateFile(path,0x10000,7,IntPtr.Zero,3,0,IntPtr.Zero);
+  if(h==new IntPtr(-1))throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+  CloseHandle(h);
+ }
+}
+'@
+ }
+ # Group by actual volume, including mounted volumes and directory junctions.
+ $groups=@{}
+ foreach($row in $plan){
+  $path=[IO.Path]::GetFullPath($row.Path)
+  while(-not [IO.Directory]::Exists($path)){$parent=Split-Path $path -Parent;if(-not $parent -or $parent -eq $path){throw "Не найден диск: $($row.Path)"};$path=$parent}
+  $key=[MghPreflightDisk]::Volume($path)
+  if(-not $groups.ContainsKey($key)){$groups[$key]=[pscustomobject]@{Path=$path;Bytes=[long]0}}
+  $groups[$key].Bytes+=[long]$row.Bytes
+ }
+ foreach($g in $groups.Values){
+  [ulong]$available=0;[ulong]$total=0;[ulong]$free=0
+  if(-not [MghPreflightDisk]::GetDiskFreeSpaceEx($g.Path,[ref]$available,[ref]$total,[ref]$free)){throw "Не удалось проверить свободное место: $($g.Path)"}
+  if($available -lt $g.Bytes){throw ('Недостаточно места на диске {0}: свободно {1:N1} ГБ, для безопасной подготовки нужно примерно {2:N1} ГБ. Освободи место и повтори установку.' -f $g.Path,($available/1GB),($g.Bytes/1GB))}
+ }
+}
+function AssertInstallationAccess($seed,[string]$ro,[string]$data){
+ foreach($folder in @($data,$ro)){
+  $probe=Join-Path $folder ('.mgh-preflight-'+[guid]::NewGuid().ToString('N')+'.tmp')
+  try{[IO.File]::WriteAllText($probe,'MGHelper access check');[IO.File]::Delete($probe)}catch{throw "Нет доступа к папке $folder. Разреши запись в эту папку и повтори установку. Причина: $($_.Exception.Message)"}
+ }
+ foreach($s in $seed){
+  $target=Join-Path $ro $s.RelativePath
+  try{
+   if((Get-Item -LiteralPath $target -Force).Attributes -band [IO.FileAttributes]::ReadOnly){throw 'У файла установлен атрибут «Только чтение».'}
+   [MghPreflightDisk]::CheckReplacement($target)
+   AssertTargetWritable $target
+  }catch{throw "Файл РО занят или недоступен для замены: $target. Закрой GTA, Miami и Majestic Launcher. Если не помогло, проверь разрешения файла. Причина: $($_.Exception.Message)"}
+ }
+}
 function SetRoSharedStore([string]$root,$seed){
  $script:RoSharedRoot=$null
  if(-not $root){return}

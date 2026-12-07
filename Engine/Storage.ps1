@@ -42,6 +42,39 @@ function PreparedKey($targets,$desired,$overlays,$state,$config,$metadata){
  $installed=@($targets.Values|Sort-Object Name|Select-Object Name,Path,Hash,Size)
  return BytesHash ([Text.Encoding]::UTF8.GetBytes(([pscustomobject]@{Version=1;Code=$code;Files=$files;Packs=$packs;Targets=$installed;State=$state;Config=$config;Metadata=$metadata}|ConvertTo-Json -Depth 30 -Compress)))
 }
+function FastPreparationKey($files,$targets,$state,$config){
+ $inputs=@(foreach($file in @($files|Where-Object {$_}|ForEach-Object {[IO.Path]::GetFullPath($_)}|Sort-Object -Unique)){
+  [pscustomobject]@{File=$file;Hash=$(if(Test-Path -LiteralPath $file -PathType Leaf){FileHash $file}else{'Absent'})}
+ })
+ $archives=@($targets.Values|Sort-Object Name|Select-Object Name,Path,Hash,Size)
+ return BytesHash ([Text.Encoding]::UTF8.GetBytes(([pscustomobject]@{Version=1;Inputs=$inputs;Targets=$archives;State=$state;Config=$config}|ConvertTo-Json -Depth 30 -Compress)))
+}
+function FastPreparationFiles($source,$clean,$miami,$data,$original,$state=$null){
+ $files=@((Join-Path $source 'update\update.rpf'),(Join-Path $source 'common.rpf'),(Join-Path $source 'GTA5.exe'),$clean,
+  (Join-Path $source 'x64\audio\sfx\RESIDENT.rpf'),(Join-Path $source 'x64\audio\sfx\WEAPONS_PLAYER.rpf'),
+  (Join-Path $env:LOCALAPPDATA 'MiamiGraphics\install_state.json'),(Join-Path $env:LOCALAPPDATA 'MiamiGraphics\svoy_installed.json'),
+  (Join-Path $data 'baselines.json'),(Join-Path $data 'installation.json'))
+ foreach($name in 'RageLib.dll','RageLib.GTA5.dll','CodeWalker.Core.dll','MiamiGraphics.Core.dll','mg_core.dll','MiamiCore.exe','Miami Graphics.runtimeconfig.json','MiamiCore.runtimeconfig.json',
+  'additionals\rukzak\miami_rukzak_v2.rpf','additionals\carlogos\miami_cars.rpf','additionals\fastjoin\playerswitch.meta'){$files+=Join-Path $miami $name}
+ $keys=Join-Path $miami 'additionals\keys'
+ if(Test-Path -LiteralPath $keys){$files+=@(Get-ChildItem -LiteralPath $keys -File|ForEach-Object FullName)}
+ $files+=@(Get-ChildItem -LiteralPath $PSScriptRoot -File|Where-Object {$_.Extension -in @('.ps1','.dll','.json') -and $_.Name -notin @('Bootstrap.ps1','Menu.ps1')}|ForEach-Object FullName)
+ if($original){foreach($name in 'update.rpf','common.rpf','x64a.rpf','x64g.rpf','RESIDENT.rpf','WEAPONS_PLAYER.rpf'){$files+=Join-Path $original $name}}
+ foreach($owned in @($state.Owned)){if($owned.Baseline){$files+=Join-Path (BridgeHome) $owned.Baseline}}
+ return @($files)
+}
+function ReadFastPrepared($data,$fastKey,$targets){
+ if(-not $fastKey){return $null}
+ $index=Join-Path $data 'prepared.json'
+ if(-not(Test-Path -LiteralPath $index)){return $null}
+ try{
+  $p=Get-Content -LiteralPath $index -Raw|ConvertFrom-Json
+  if($p.FastKey -ne $fastKey){return $null}
+  $result=ReadPrepared $data $p.Key $targets
+  if($result){$result|Add-Member NoteProperty HasGaps ([bool]$p.HasGaps);$result|Add-Member NoteProperty Key $p.Key}
+  return $result
+ }catch{return $null}
+}
 function ReadPrepared($data,$key,$targets){
  $index=Join-Path $data 'prepared.json';if(-not(Test-Path -LiteralPath $index)){return $null}
  try{

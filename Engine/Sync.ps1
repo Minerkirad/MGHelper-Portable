@@ -15,6 +15,15 @@ $global:SkipLauncherCheck=$SkipLauncherCheck.IsPresent
 . "$PSScriptRoot\Storage.ps1"
 . "$PSScriptRoot\Report.ps1"
 . "$PSScriptRoot\Selections.ps1"
+$script:performanceRows=[Collections.Generic.List[object]]::new()
+$script:performanceWatch=[Diagnostics.Stopwatch]::StartNew();$script:performanceStage='Startup';$script:performanceAt=0.0
+function StartPerformanceStage([string]$name){
+ $now=$script:performanceWatch.Elapsed.TotalSeconds
+ $row=[pscustomobject]@{Stage=$script:performanceStage;Seconds=[math]::Round($now-$script:performanceAt,3);TotalSeconds=[math]::Round($now,3)}
+ $script:performanceRows.Add($row)
+ Write-Host ('[Время] {0}: {1:N1} с' -f $row.Stage,$row.Seconds)
+ $script:performanceStage=$name;$script:performanceAt=$now
+}
 Add-Type -TypeDefinition 'using System; public static class MiamiRoBytes { public static bool Same(byte[] a, byte[] b) { if(a==null || b==null) return a==b; return a.AsSpan().SequenceEqual(b); } }'
 $configFile=Join-Path $PSScriptRoot 'config.json'
 if(-not(Test-Path -LiteralPath $configFile)){
@@ -32,6 +41,7 @@ $lockStream=$null;$installerMutex=$null;$transcribing=$false;$operationFailed=$f
 $privateTemp=$null;$previousTemp=$env:TEMP;$previousTmp=$env:TMP
 try{
  $installerMutex=OpenInstallerLock
+ if($Mode -eq 'Apply'){Write-Host "PREFLIGHT`tПроверяем запущенные программы...";AssertStopped}
  $lockStream=[IO.File]::Open((Join-Path $data 'sync.lock'),'OpenOrCreate','ReadWrite','None')
  $run=Join-Path $runs (([datetime]::UtcNow.ToString('yyyyMMdd-HHmmss'))+'-'+[guid]::NewGuid().ToString('N').Substring(0,6))
  New-Item -ItemType Directory -Path $run|Out-Null
@@ -41,7 +51,7 @@ try{
  [IO.File]::WriteAllText($tempProbe,'ok');[IO.File]::Delete($tempProbe)
  $env:TEMP=$privateTemp;$env:TMP=$privateTemp
  Start-Transcript -LiteralPath (Join-Path $run 'console.log')|Out-Null;$transcribing=$true
- if($script:BridgeEngineRevision -ne '2026.12.06-locks.2'){throw 'Неполное обновление Engine: Sync.ps1 и Core.ps1 из разных выпусков. Замени всю папку Engine из ZIP, сохранив свою Data.'}
+ if($script:BridgeEngineRevision -ne '2026.12.06-preflight.1'){throw 'Неполное обновление Engine: Sync.ps1 и Core.ps1 из разных выпусков. Замени всю папку Engine из ZIP, сохранив свою Data.'}
  $engineInfo=[pscustomobject]@{Revision=$script:BridgeEngineRevision;Directory=$PSScriptRoot;CoreHash=(Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'Core.ps1') -Algorithm SHA256).Hash;ProcessId=$PID;PowerShell=$PSVersionTable.PSVersion.ToString()}
  SaveJson $engineInfo (Join-Path $run 'engine-info.json')
  Write-Host "Движок MGHelper: $($engineInfo.Revision). Engine: $PSScriptRoot"
@@ -100,7 +110,7 @@ try{
   Write-Host 'Откат выполнен и проверен.' -ForegroundColor Green
   return
  }
- if($Mode -eq 'Apply'){AssertStopped}
+ if($Mode -eq 'Apply'){Write-Host "PREFLIGHT`tПроверяем запущенные программы...";AssertStopped}
  [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'ReduxBridge.Discovery.dll')))
  $discoveryProbe=[string](@(Get-Content -Raw "$PSScriptRoot\targets.json"|ConvertFrom-Json)[0].RelativePath)
  $knownFolders=[ReduxBridgeDiscovery.Finder]::Known($discoveryProbe)
@@ -154,6 +164,11 @@ try{
  $launcherPaths=Join-Path $env:APPDATA 'majestic-launcher\Multiplayer\majestic.json'
  if(Test-Path -LiteralPath $launcherPaths){try{$launcherSettings=Get-Content -LiteralPath $launcherPaths -Raw|ConvertFrom-Json;if($launcherSettings.gtapath){$roCandidates=@($launcherSettings.gtapath)+$roCandidates}}catch{}}
  $RussiaOnline=ChoosePath $RussiaOnline $config.RussiaOnline $roCandidates $roProbe 'Папка Russia Online'
+ if($Mode -eq 'Apply'){
+  Write-Host "PREFLIGHT`tПроверяем свободное место и доступ к файлам..."
+  AssertInstallationSpace (InstallationSpacePlan $seed $data $RussiaOnline (Get-Item -LiteralPath (Join-Path $SourceGta 'update\update.rpf')).Length)
+  AssertInstallationAccess $seed $RussiaOnline $data
+ }
  SetRoSharedStore $RussiaOnline $seed
  ReadSharedRoState $seed $data
  if(Test-Path -LiteralPath $statePath){$state=Get-Content -LiteralPath $statePath -Raw|ConvertFrom-Json}
@@ -214,7 +229,9 @@ try{
   }
  }
  $originalDir=$null
+ if($Mode -eq 'Apply'){Write-Host "PREFLIGHT`tПроверяем версию РО и резервные оригиналы..."}
  if($Mode -in @('Apply','Prepare')){$originalDir=EnsureOriginals $targets $seed $config $data}
+ if($Mode -eq 'Apply'){Write-Host "PREFLIGHT`tПроверка пройдена. Начинаем подготовку редукса."}
  if($originalDir){EnableStableHashRoot $originalDir}
  function Want($arc,$p,$bytes,$reason){
   if(IsMajesticOnly $p){return}
@@ -222,9 +239,24 @@ try{
   $desired[$arc][$p]=$bytes
   $details.Add([pscustomobject]@{Archive=$arc;Path=$p;Action=$reason;Hash=(BytesHash $bytes)})
  }
+ StartPerformanceStage 'SourceComparison'
  Write-Host 'Сравниваю содержимое Miami с чистой GTA побайтово...'
  $sourceHash=FileHash $sourceFile;$cleanHash=FileHash $CleanUpdate
  if($miamiSettings.PostInstallSha256 -and $sourceHash -ne ([string]$miamiSettings.PostInstallSha256).Trim()){throw 'Файлы или настройки Miami изменились во время проверки. Дождись окончания изменений в Miami и повтори запуск.'}
+ $fastFiles=FastPreparationFiles $SourceGta $CleanUpdate $MiamiApp $data $originalDir $state
+ $fastKey=$null;$fastSourceKey=$null
+ try{$fastKey=FastPreparationKey $fastFiles $targets $state $config;$fastSourceKey=FastPreparationKey @($fastFiles|Where-Object {$_ -ne (Join-Path $data 'baselines.json')}) $targets $state $config}catch{$fastKey=$null;Write-Host 'Быстрая проверка зависимостей недоступна: выполняю полную подготовку.'}
+ :PreparePlan do {
+ $early=ReadFastPrepared $data $fastKey $targets
+ if($early){
+  $journal=$early.Journal;$jp=$early.Path;$preparedKey=$early.Key;$script:reportLimits=$early.HasGaps
+  $entries=[Collections.Generic.List[object]]::new();foreach($entry in $journal.Entries){$entries.Add($entry)}
+  $newOwned=[Collections.Generic.List[object]]::new();foreach($owned in $journal.OwnedAfter){$newOwned.Add($owned)}
+  $installedAfter=@($journal.InstalledAfter)
+  Write-Host 'Готовая сборка и все входные файлы проверены по SHA256: повторная обработка настроек и звуков не нужна.' -ForegroundColor Green
+  if($early.HasGaps){Write-Host 'Часть сборки не перенесена: сохраняются ограничения предыдущей проверенной подготовки.' -ForegroundColor Yellow}
+  break PreparePlan
+ }
  $rows=[Collections.Generic.List[object]]::new()
  $dh=[IO.File]::OpenHandle($sourceFile,'Open','Read','Read');$ch=[IO.File]::OpenHandle($CleanUpdate,'Open','Read','Read')
  $th=[IO.File]::OpenHandle($targets['update.rpf'].Path,'Open','Read','Read');$coh=[IO.File]::OpenHandle($targets['common.rpf'].Path,'Open','Read','Read')
@@ -251,6 +283,7 @@ try{
     foreach($oldDelta in @(Get-ChildItem -LiteralPath $deltaCacheDir -File -Filter '*.json'|Sort-Object LastWriteTimeUtc -Descending|Select-Object -Skip 8)){RemoveGeneratedItem $oldDelta.FullName $deltaCacheDir}
    }catch{Write-Host 'История сравнений не сохранена; сборка продолжена без неё.' -ForegroundColor Yellow}
   }
+  StartPerformanceStage 'SettingsAndAudioPlanning'
   foreach($r in $rows|Where-Object {$_.Supported -and $_.Status -ne 'Removed'}){
    $p=$r.Path;if(IsArmorEntry $p){continue};if($p -match '^(car_logos|miami_nodirt|miamibackpacks)/'){continue};$old=Payload $th $tt $p
    # Native tables live in x64a on RO; Steam promotes some into update.rpf.
@@ -304,6 +337,7 @@ try{
   # A custom recipe can disable skid marks without changing the decal IDs in
   # the exported update archive. Adapt this selected visual setting explicitly.
   $recipePath=Join-Path $env:LOCALAPPDATA 'MiamiGraphics\svoy_installed.json'
+  StartPerformanceStage 'RecipeAndEffects'
   if(Test-Path -LiteralPath $recipePath){
    $recipeHash=FileHash $recipePath;$recipeState=Get-Content -Raw $recipePath|ConvertFrom-Json
    if($recipeState.ReduxId -eq $miamiSettings.ReduxId -and $recipeState.Recipe){
@@ -374,6 +408,7 @@ try{
   if($cycles.Count -lt 10){throw 'Source weather format is unsupported'}
   $alt=$weather
   $cycleReport=[Collections.Generic.List[object]]::new()
+  StartPerformanceStage 'WeatherCycles'
   foreach($m in $cycles){
    $uri=$m.Groups[1].Value.Trim();$fn=[IO.Path]::GetFileName($uri.Replace('/','\')).ToLowerInvariant()
    if($fn -notmatch '^w_[a-z0-9_]+\.xml$'){throw "Unsupported cycle path $uri"}
@@ -451,6 +486,7 @@ try{
   }
  }finally{$dh.Dispose();$ch.Dispose();$th.Dispose();$coh.Dispose()}
  # Camera transitions are independent of server download speed.
+ StartPerformanceStage 'WaterAndAudio'
  $fast=Setting $miamiSettings 'FastJoinEnabled'
  if($null -eq $fast){$b=ReadPayload $targets['common.rpf'].Path 'common.rpf' 'data/playerswitch.meta'}elseif($fast){$b=[IO.File]::ReadAllBytes((Join-Path $MiamiApp 'additionals\fastjoin\playerswitch.meta'))}else{$b=ReadPayload (Join-Path $SourceGta 'common.rpf') 'common.rpf' 'data/playerswitch.meta'}
  Want 'common.rpf' 'data/playerswitch.meta' $b 'FastJoin source state'
@@ -518,6 +554,7 @@ if($bellParts.Count){
 
  # Relocate whole banks only when both native archives fit; retain explicit ownership
  # across switches and rollback, including banks that had no original destination.
+ StartPerformanceStage 'AudioLayoutAndRouting'
  $previousMoves=@($state.NativeAudioMoves|Where-Object {$_})
  foreach($bank in $previousMoves){if($bank -notmatch '^[a-zA-Z0-9_]+\.awc$'){throw 'Invalid saved native audio bank'}}
  # Fit native audio before rebuilding large graphical archives. Compaction only
@@ -725,6 +762,7 @@ if($bellParts.Count){
   [pscustomobject]@{Archive=$audioName;CompressedBanks=$compressed;SelectedCompressed=$selectedCompressed;NeedsRepair=($selectedCompressed.Count -gt 0);Policy='Native banks when verified layout fits; exact samples; runtime unverified'}
  })
  SaveJson $audioStorageReport (Join-Path $run 'audio-storage.json')
+ StartPerformanceStage 'PreparedCacheAndBaselines'
  $preparedKey=PreparedKey $targets $desired $overlays $state $config $metadata
  $cached=ReadPrepared $data $preparedKey $targets
  if($cached){
@@ -779,6 +817,7 @@ if($bellParts.Count){
    $entries.Add([pscustomobject]@{Name=$arc;Target=$t.Path;Before=$before;BeforeShared=$sharedBefore;BeforeHash=$t.Hash;After=$after;AfterHash=$archiveCache.Hash;Ticks=$t.Ticks;RelativePath=$t.RelativePath})
    continue
   }
+  StartPerformanceStage ("Build:"+$arc)
   Write-Host "Собираю $arc..."
   $buildSource=FindVerifiedOriginal $data $seed $arc
   if(-not $buildSource){throw "Нужен проверенный оригинал РО: $arc"}
@@ -803,12 +842,14 @@ if($bellParts.Count){
    elseif($bellParts.Count){NormalizeAudioStorage $after $arc @('collision.awc')}
   }
   if($arc -eq 'x64a.rpf' -and (Get-Item -LiteralPath $after).Length -gt $t.Size){CompactNativeArchive $after $arc $allowed (Join-Path $run 'native-lossless-verification.json')}
+  StartPerformanceStage ("Fit:"+$arc)
   FitArchiveLosslessly $after $arc $t.Size $allowed (Join-Path $run ('lossless-fit-'+$arc))
   SealArchive $after $arc $t.Size
   if($arc -in @('RESIDENT.rpf','WEAPONS_PLAYER.rpf')){
    $unexpected=@(CompressedAudioPaths $after $arc|Where-Object {($arc -eq 'WEAPONS_PLAYER.rpf' -and $weaponsNative) -or ($arc -eq 'RESIDENT.rpf' -and ($residentNative -or ($_ -eq 'collision.awc' -and $bellParts.Count)))})
    if($unexpected.Count){throw "Звуковые банки остались сжатыми после сборки: $arc/$($unexpected -join ',')"}
   }
+  StartPerformanceStage ("Verify:"+$arc)
   $archiveVerification=@(VerifyArchive $buildSource $after $arc $allowed $deleted)
   $verification+=$archiveVerification
   $hash=FileHash $after
@@ -832,6 +873,7 @@ if($bellParts.Count){
  $jp=Join-Path $run 'transaction.json';SaveJson $journal $jp
  RemoveBuildScratch $run
  }
+ }while($false)
  # Even a reused build must still match every source and destination immediately
  # before commit: launchers may update files while the tool is preparing.
  if((FileHash $sourceFile) -ne $sourceHash -or (FileHash $CleanUpdate) -ne $cleanHash){throw 'Исходная GTA изменилась во время проверки'}
@@ -839,12 +881,18 @@ if($bellParts.Count){
  if($miamiSettingsHash -and (FileHash $miamiState) -ne $miamiSettingsHash){throw 'Настройки Miami изменились'}
  foreach($dep in $sourceDependencyHashes.Keys){if((FileHash $dep) -ne $sourceDependencyHashes[$dep]){throw 'Исходные файлы Miami изменились'}}
  foreach($t in $targets.Values){if((FileHash $t.Path) -ne $t.Hash){throw 'Файлы РО изменились во время проверки'}}
+ if($fastKey){$finalFastFiles=FastPreparationFiles $SourceGta $CleanUpdate $MiamiApp $data $originalDir $state;$finalFastKey=FastPreparationKey $finalFastFiles $targets $state $config
+  if((FastPreparationKey @($finalFastFiles|Where-Object {$_ -ne (Join-Path $data 'baselines.json')}) $targets $state $config) -ne $fastSourceKey){throw 'Исходники, настройки или движок изменились во время подготовки. Повтори запуск.'}
+  if($early -and $finalFastKey -ne $fastKey){throw 'Входные файлы изменились во время быстрой проверки. Повтори запуск.'}
+  $fastKey=$finalFastKey
+ }
  if($Mode -eq 'Prepare'){
-  SaveJson ([pscustomobject]@{Key=$preparedKey;Journal=[IO.Path]::GetRelativePath((BridgeHome),$jp);Hash=(FileHash $jp)}) (Join-Path $data 'prepared.json')
+  SaveJson ([pscustomobject]@{Key=$preparedKey;FastKey=$fastKey;HasGaps=[bool]$script:reportLimits;Journal=[IO.Path]::GetRelativePath((BridgeHome),$jp);Hash=(FileHash $jp)}) (Join-Path $data 'prepared.json')
   $lastRunDir=if($state.LastJournal){Split-Path (Join-Path (BridgeHome) $state.LastJournal) -Parent}else{''}
   ClearOldRuns $runs @($run,(Split-Path $jp -Parent),$lastRunDir)
   Write-Host "Готово и проверено, без установки: $(Split-Path $jp -Parent)" -ForegroundColor Green;return
  }
+ StartPerformanceStage 'CommitAndReceipt'
  if($entries.Count){CommitJournal $journal $jp;RememberKnownHashes $targets (Join-Path $PSScriptRoot 'targets.json')}
  $state.Owned=@($newOwned.ToArray())
  $state.Installed=$installedAfter
@@ -865,6 +913,7 @@ if($bellParts.Count){
  if($run -and (Test-Path -LiteralPath $run)){$errorDetails=[pscustomobject]@{Message=$_.Exception.Message;Stack=$_.ScriptStackTrace;TimeUtc=[datetime]::UtcNow.ToString('o');Engine=$engineInfo;FileLocks=@($script:FileLockReports)};try{SaveJson $errorDetails (Join-Path $run 'error.json')}catch{}}
  exit 1
 }finally{
+ try{StartPerformanceStage 'Finished';if($run -and (Test-Path -LiteralPath $run)){SaveJson @($script:performanceRows.ToArray()) (Join-Path $run 'performance.json')}}catch{}
  CloseStableHashCache
  $env:TEMP=$previousTemp;$env:TMP=$previousTmp
  if($privateTemp -and (Test-Path -LiteralPath $privateTemp)){try{RemoveGeneratedItem $privateTemp $run}catch{Write-Host 'Временная папка сборки будет удалена при следующей очистке.' -ForegroundColor Yellow}}

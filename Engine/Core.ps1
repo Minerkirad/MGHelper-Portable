@@ -1,4 +1,4 @@
-$script:BridgeEngineRevision='2026.12.06-locks.2'
+$script:BridgeEngineRevision='2026.12.06-preflight.1'
 function BridgeHome {
  if((Split-Path $PSScriptRoot -Leaf) -eq 'Engine'){return Split-Path $PSScriptRoot -Parent}
  return $PSScriptRoot
@@ -18,7 +18,7 @@ function SaveJson($value,$path){
 function EnableStableHashRoot([string]$root){
  if(-not $root){return}
  if(-not $script:stableHashCache){$script:stableHashCache=@{}}
- $script:stableHashRoots=@($script:stableHashRoots)+([IO.Path]::GetFullPath($root).TrimEnd('\')+'\')
+ $script:stableHashRoots=@($script:stableHashRoots|Where-Object {$_})+([IO.Path]::GetFullPath($root).TrimEnd('\')+'\')
 }
 function CloseStableHashCache {
  if($script:stableHashCache){foreach($entry in $script:stableHashCache.Values){$entry.Stream.Dispose()}}
@@ -30,7 +30,7 @@ function ReleaseStableHashFile($p){
 }
 function FileHash($p,[switch]$Uncached){
  $path=[IO.Path]::GetFullPath($p);$stable=$false
- foreach($root in $script:stableHashRoots){if($path.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)){$stable=$true;break}}
+ foreach($root in $script:stableHashRoots){if($root -and $path.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)){$stable=$true;break}}
  if($Uncached -or -not $stable){return (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash}
  if($script:stableHashCache.ContainsKey($path)){return $script:stableHashCache[$path].Hash}
  # Reuse a digest only while Windows denies writes, deletion and renaming of
@@ -71,13 +71,14 @@ function RememberKnownHashes($targets,$targetsFile){
  }catch{Write-Host "Не удалось записать известные хеши в targets.json: $($_.Exception.Message)" -ForegroundColor Yellow}
 }
 function AssertStopped {
- $procs=@(Get-Process -ErrorAction SilentlyContinue|Where-Object ProcessName -match '(?i)^GTA(?:5|V)|majestic')
+ $procs=@(Get-Process -ErrorAction SilentlyContinue|Where-Object ProcessName -match '(?i)^GTA(?:5|V)|majestic|^Miami(?: Graphics|Graphics)?$')
  $game=@($procs|Where-Object ProcessName -match '(?i)^GTA(?:5|V)')
  if($game.Count){throw 'Закрой игру GTA и запусти батник ещё раз.'}
  $launcher=@($procs|Where-Object ProcessName -match '(?i)majestic')
  if($launcher.Count){
   throw 'Закрой игру и Majestic Launcher полностью, включая трей, и запусти батник ещё раз.'
  }
+ if(@($procs|Where-Object ProcessName -match '(?i)^Miami(?: Graphics|Graphics)?$').Count){throw 'Закрой Miami Graphics полностью, включая трей, затем повтори установку.'}
 }
 function Payload($h,$toc,$path){
  if(-not $script:tocIndexes){$script:tocIndexes=[Collections.Generic.Dictionary[object,object]]::new([Collections.Generic.ReferenceEqualityComparer]::Instance)}
@@ -267,6 +268,7 @@ function VerifyExpectedPayload($actual,$expected,$path,[bool]$isArchive){
  }
 }
 function VerifyTree($ah,$at,$bh,$bt,$prefix,$allowed,$deleted,$stats){
+ InitializeFastRpfCompare
  $ai=@{};$bi=@{};foreach($i in $at.Items){$ai[$i.Path]=$i};foreach($i in $bt.Items){$bi[$i.Path]=$i}
  foreach($i in $at.Items){
   $p=$prefix+$i.Path;$j=$bi[$i.Path]
@@ -276,6 +278,16 @@ function VerifyTree($ah,$at,$bh,$bt,$prefix,$allowed,$deleted,$stats){
    if(-not $j.IsArchive){throw "Тип архива изменён: $p"}
    VerifyTree $ah ([MiamiGraphics.Core.Services.Vegetation.Index.RpfReader]::ReadNested($ah,$i)) $bh ([MiamiGraphics.Core.Services.Vegetation.Index.RpfReader]::ReadNested($bh,$j)) ($p+'/') $allowed $deleted $stats
   }else{
+   # Identical stored bytes with identical decoding metadata imply identical
+   # logical bytes. Planned replacements still take the full expected-byte path.
+   if(-not $i.IsArchive -and -not $allowed.ContainsKey($p) -and
+      $i.Size -eq $j.Size -and $i.SystemFlags -eq $j.SystemFlags -and
+      $i.GraphicsFlags -eq $j.GraphicsFlags -and $i.Uncompressed -eq $j.Uncompressed -and
+      $i.Encrypted -eq $j.Encrypted -and $i.Compressed -eq $j.Compressed -and
+      $i.Name -ceq $j.Name -and $at.Aes -eq $bt.Aes){
+    $skip=if($i.Resource){16L}else{0L}
+    if($i.Size -ge $skip -and [MiamiRoStoredCompare]::Equal($ah,($i.At+$skip),$bh,($j.At+$skip),($i.Size-$skip))){$stats.Checked++;continue}
+   }
    $a=[MiamiGraphics.Core.Services.Vegetation.Index.RpfReader]::Read($ah,$at,$i);$b=[MiamiGraphics.Core.Services.Vegetation.Index.RpfReader]::Read($bh,$bt,$j);$stats.Checked++
    if($allowed.ContainsKey($p)){VerifyExpectedPayload $b $allowed[$p] $p $j.IsArchive}
    if(-not (SameBytes $a $b)){if(-not $allowed.ContainsKey($p)){throw "Незапланированная правка: $p"};$stats.Changed++}
@@ -505,8 +517,15 @@ function CompactNativeArchive($dest,$name,$allowed,$reportPath,[int]$iterations=
    if($i.Resource){try{$decoded=[CodeWalker.GameFiles.ResourceBuilder]::Decompress((ResourceBody $raw))}catch{$compressible=$false}}
    $id=$rows.Count.ToString('D4')
    if($compressible){
-    $cacheFile=Join-Path $cacheDir ((BytesHash $decoded)+$(if($iterations -eq 5){''}else{'-i'+$iterations})+'.deflate')
-    if(Test-Path -LiteralPath $cacheFile){try{$candidate=[IO.File]::ReadAllBytes($cacheFile);if(SameBytes ([CodeWalker.GameFiles.ResourceBuilder]::Decompress($candidate)) $decoded){$packed=$candidate}}catch{}}
+    $decodedHash=BytesHash $decoded
+    # A stronger, already verified stream is also valid in the fast pass.
+    # Do not rebuild dozens of containers with worse compression while a
+    # smaller encoding of the exact same bytes is already available locally.
+    $levels=@(@($iterations,5,30)|Where-Object {$_ -ge $iterations}|Sort-Object -Descending -Unique)
+    foreach($level in $levels){
+     $cacheFile=Join-Path $cacheDir ($decodedHash+$(if($level -eq 5){''}elseif($level -eq 0){'-ld12'}else{'-i'+$level})+'.deflate')
+     if(Test-Path -LiteralPath $cacheFile){try{$candidate=[IO.File]::ReadAllBytes($cacheFile);if(($null -eq $packed -or $candidate.Length -lt $packed.Length) -and (SameBytes ([CodeWalker.GameFiles.ResourceBuilder]::Decompress($candidate)) $decoded)){$packed=$candidate}}catch{}}
+    }
     if($null -eq $packed){[IO.File]::WriteAllBytes((Join-Path $packing ($id+'.decoded')),$decoded)}
    }
    # Check every compressed stream before it is allowed into the candidate.
@@ -518,7 +537,7 @@ function CompactNativeArchive($dest,$name,$allowed,$reportPath,[int]$iterations=
  & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File (Join-Path $PSScriptRoot 'ZopfliWorker.ps1') -Folder $packing -Iterations $iterations
  if($LASTEXITCODE -ne 0){throw 'Lossless compression worker failed'}
  }else{Write-Host 'Сжатие: все ресурсы уже есть в проверенном кэше.'}
- foreach($row in $rows){if($row.Compressible){if($null -eq $row.Packed){$row.Packed=[IO.File]::ReadAllBytes((Join-Path $packing ($row.Id+'.packed')))};$decoded=[CodeWalker.GameFiles.ResourceBuilder]::Decompress($row.Packed);if((BytesHash $decoded) -ne $row.DecodedHash){throw 'Lossless stream contents mismatch'};[IO.File]::WriteAllBytes((Join-Path $cacheDir ($row.DecodedHash+$(if($iterations -eq 5){''}else{'-i'+$iterations})+'.deflate')),$row.Packed)}}
+ foreach($row in $rows){if($row.Compressible){if($null -eq $row.Packed){$row.Packed=[IO.File]::ReadAllBytes((Join-Path $packing ($row.Id+'.packed')))};$decoded=[CodeWalker.GameFiles.ResourceBuilder]::Decompress($row.Packed);if((BytesHash $decoded) -ne $row.DecodedHash){throw 'Lossless stream contents mismatch'};[IO.File]::WriteAllBytes((Join-Path $cacheDir ($row.DecodedHash+$(if($iterations -eq 5){''}elseif($iterations -eq 0){'-ld12'}else{'-i'+$iterations})+'.deflate')),$row.Packed)}}
  $temp=$dest+'.lossless-'+[guid]::NewGuid().ToString('N')
  $arc=[RageLib.GTA5.ArchiveWrappers.RageArchiveWrapper7]::Create($temp)
  $report=[Collections.Generic.List[object]]::new()
@@ -730,7 +749,8 @@ function FitArchiveLosslessly($dest,$name,$size,$allowed,$folder){
   $r=[CodeWalker.GameFiles.RpfFile]::new($file,$label);$r.ScanStructure($null,$null)
   return $r.GetDefragmentedFileSize($true)
  }
- if((RequiredBytes $dest $name) -le $size){return}
+ $requiredBytes=RequiredBytes $dest $name
+ if($requiredBytes -le $size){return}
  # Whole-container replacement below must not hide a missing planned import.
  foreach($key in @($allowed.Keys)){
   $actual=ReadPayload $dest $name $key
@@ -749,17 +769,18 @@ function FitArchiveLosslessly($dest,$name,$size,$allowed,$folder){
  }
  $report=[Collections.Generic.List[object]]::new()
  foreach($effort in @(0,5,30)){
-  if((RequiredBytes $dest $name) -le $size){break}
+  if($requiredBytes -le $size){break}
   # Root resources need every compression effort too, not only the fast pass.
   Write-Host "Сжатие основных ресурсов $name, уровень $effort..."
   if($effort -eq 0 -or $name -ne 'update.rpf'){CompactNativeArchive $dest $name $allowed (Join-Path $folder ("root-compression-$effort.json")) $effort}
-  if((RequiredBytes $dest $name) -le $size){break}
+  $requiredBytes=RequiredBytes $dest $name
+  if($requiredBytes -le $size){break}
  $batch=[Collections.Generic.Dictionary[string,byte[]]]::new()
  $childNumber=0
  foreach($child in $children){
   $childNumber++
   Write-Host "Вложенные архивы: $childNumber/$($children.Count), уровень $effort"
-  if((RequiredBytes $dest $name) -le $size){break}
+  if($requiredBytes -le $size){break}
   Write-Host "Перепаковка без потери качества: $($child.Path). Это может занять несколько минут."
   $before=Join-Path $folder 'container-before.rpf';$after=Join-Path $folder 'container-after.rpf'
   [byte[]]$raw=ReadPayload $dest $name $child.Path
@@ -779,11 +800,12 @@ function FitArchiveLosslessly($dest,$name,$size,$allowed,$folder){
   # containers after the parent already fits its fixed-size slot.
   $batchSavings=0L
   foreach($entry in $report){if($entry.Iterations -eq $effort -and $batch.ContainsKey($entry.Path)){$batchSavings+=[long]$entry.SavedBytes}}
-  if($batch.Count -and $batchSavings -ge ((RequiredBytes $dest $name)-$size)){
+  if($batch.Count -and $batchSavings -ge ($requiredBytes-$size)){
    $rebuilt=Join-Path $folder 'parent-rebuilt.rpf'
    BuildArchive $name $dest $rebuilt $batch (Join-Path $folder 'parent-stage')
    $null=VerifyArchive $dest $rebuilt $name $batch $empty
    [IO.File]::Move($rebuilt,$dest,$true)
+   $requiredBytes=RequiredBytes $dest $name
    foreach($key in $batch.Keys){$allowed[$key]=$batch[$key]}
    $batch.Clear()
   }
@@ -795,10 +817,11 @@ function FitArchiveLosslessly($dest,$name,$size,$allowed,$folder){
   $empty=[Collections.Generic.HashSet[string]]::new()
   $null=VerifyArchive $dest $rebuilt $name $batch $empty
   [IO.File]::Move($rebuilt,$dest,$true)
+  $requiredBytes=RequiredBytes $dest $name
   foreach($key in $batch.Keys){$allowed[$key]=$batch[$key]}
  }
  }
- if((RequiredBytes $dest $name) -gt $size){
+ if($requiredBytes -gt $size){
   Write-Host "Перепаковка основных ресурсов $name без потери качества..."
   CompactNativeArchive $dest $name $allowed (Join-Path $folder 'root-compression.json')
  }

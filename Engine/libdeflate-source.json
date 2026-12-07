@@ -1,0 +1,7 @@
+{
+  "Repository": "https://github.com/ebiggers/libdeflate",
+  "Version": "1.25",
+  "Commit": "c8c56a20f8f621e6a966b716b31f1dedab6a41e3",
+  "SHA256": "77FD96085F18925A813A595C52B9B9B6B7FFBD007855FDB7695B20199B4E82A2",
+  "Build": "MSVC 19.44 Release x64 /MT; CMake shared library; compression level 12"
+}

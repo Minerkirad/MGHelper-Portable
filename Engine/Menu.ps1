@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference='Stop'
+$ErrorActionPreference='Stop'
 $engine=Join-Path $PSHOME 'pwsh.exe'
 # Classic conhost pauses writes while QuickEdit selection is active. Prevent
 # accidental mouse selection from suspending long archive builds.

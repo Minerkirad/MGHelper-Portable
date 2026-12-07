@@ -20,11 +20,17 @@ function NativeAudioLayout($packs,[string[]]$previousMoves){
    $best=$null
    # Prefer few relocations; within the same count move the fewest bytes.
    for($count=1;$count -le 3 -and -not $best;$count++){
-    for($i=0;$i -lt $choices.Count;$i++){for($j=0;$j -lt $choices.Count;$j++){for($k=0;$k -lt $choices.Count;$k++){
-     if(($count -eq 1 -and ($j -ne 0 -or $k -ne 0)) -or ($count -eq 2 -and ($j -le $i -or $k -ne 0)) -or ($count -eq 3 -and ($j -le $i -or $k -le $j))){continue}
-     $set=@($choices[$i]);if($count -ge 2){$set+=@($choices[$j])};if($count -eq 3){$set+=@($choices[$k])}
-     $bytes=[long](($set.Bytes|Measure-Object -Sum).Sum)
-     if($bytes -ge $need -and $bytes -le $free -and (-not $best -or $bytes -lt $best.Bytes)){$best=[pscustomobject]@{Bytes=$bytes;Banks=@($set.Bank)}}
+    for($i=0;$i -lt $choices.Count;$i++){
+     $jStart=if($count -ge 2){$i+1}else{0};$jEnd=if($count -ge 2){$choices.Count}else{1}
+     for($j=$jStart;$j -lt $jEnd;$j++){
+      $kStart=if($count -eq 3){$j+1}else{0};$kEnd=if($count -eq 3){$choices.Count}else{1}
+      for($k=$kStart;$k -lt $kEnd;$k++){
+     $bytes=[long]$choices[$i].Bytes
+     if($count -ge 2){$bytes+=[long]$choices[$j].Bytes};if($count -eq 3){$bytes+=[long]$choices[$k].Bytes}
+     if($bytes -ge $need -and $bytes -le $free -and (-not $best -or $bytes -lt $best.Bytes)){
+      $set=@($choices[$i].Bank);if($count -ge 2){$set+=@($choices[$j].Bank)};if($count -eq 3){$set+=@($choices[$k].Bank)}
+      $best=[pscustomobject]@{Bytes=$bytes;Banks=$set}
+     }
     }}}
    }
    if($best){$moved=@($best.Banks);$sum=$best.Bytes;$ready=$true}
@@ -32,22 +38,63 @@ function NativeAudioLayout($packs,[string[]]$previousMoves){
  }
  [pscustomobject]@{MovedBanks=$moved;MovedBytes=$sum;Ready=$ready;Active=($moved.Count -gt 0 -or @($previousMoves).Count -gt 0);ResidentNative=([bool]($rp -and $rp.NativeStorageFits) -or @($previousMoves).Count -gt 0);WeaponsNative=([bool]($wp -and ($wp.NativeStorageFits -or $moved.Count)) -or (@($previousMoves).Count -gt 0 -and -not $wp))}
 }
+function InitializeAudioRoutingCodec {
+ if('MghAudioRouting' -as [type]){return}
+ $references=@([CodeWalker.GameFiles.RelFile].Assembly.Location)+@(Get-ChildItem -LiteralPath (Join-Path $PSHOME 'ref') -Filter '*.dll' -File|ForEach-Object FullName)
+ Add-Type -ReferencedAssemblies $references -TypeDefinition @'
+using System;
+using System.Text;
+using System.Reflection;
+using System.Collections.Generic;
+using System.Text.RegularExpressions;
+using CodeWalker.GameFiles;
+public static class MghAudioRouting {
+ public sealed class Result { public byte[] Bytes; public int Changed; }
+ static readonly Regex Container=new Regex("(?s)<ContainerName>.*?</ContainerName>");
+ static string Xml(RelData node) {var text=new StringBuilder();node.WriteXml(text,0);return text.ToString();}
+ public static Result Redirect(byte[] bytes,string[] banks) {
+  if(banks.Length==0)return new Result{Bytes=bytes,Changed=0};
+  var map=new Dictionary<uint,uint>();
+  foreach(string bank in banks) {
+   if(!Regex.IsMatch(bank,"^[a-zA-Z0-9_]+\\.awc$",RegexOptions.IgnoreCase))throw new ArgumentException("Invalid native audio bank name");
+   string name=System.IO.Path.GetFileNameWithoutExtension(bank);
+   map[JenkHash.GenHash("weapons_player/"+name)]=JenkHash.GenHash("resident/"+name);
+  }
+  var rel=new RelFile();rel.Load((byte[])bytes.Clone(),null);
+  var before=new Dictionary<uint,string>();var changed=new HashSet<uint>();
+  var members=new Dictionary<Type,MemberInfo>();
+  foreach(var node in rel.RelDatas) {
+   uint id=node.NameHash.Hash;before[id]=Xml(node);
+   Type type=node.GetType();
+   if(!members.TryGetValue(type,out var member)) {member=(MemberInfo)type.GetProperty("ContainerName")??type.GetField("ContainerName");members[type]=member;}
+   if(member==null)continue;
+   object value=member is PropertyInfo property?property.GetValue(node):((FieldInfo)member).GetValue(node);
+   if(value is MetaHash hash && map.TryGetValue(hash.Hash,out uint replacement)) {
+    var next=new MetaHash(replacement);
+    if(member is PropertyInfo setter)setter.SetValue(node,next);else ((FieldInfo)member).SetValue(node,next);
+    changed.Add(id);
+   }
+  }
+  if(changed.Count==0)return new Result{Bytes=bytes,Changed=0};
+  byte[] output=rel.Save();var check=new RelFile();check.Load(output,null);
+  if(check.RelDatas.Length!=before.Count)throw new Exception("Audio relocation changed routing node count");
+  foreach(var node in check.RelDatas) {
+   uint id=node.NameHash.Hash;
+   if(!before.TryGetValue(id,out string prior))throw new Exception("Audio relocation added sound data "+id);
+   string after=Xml(node);
+   if(changed.Contains(id)){prior=Container.Replace(prior,"<ContainerName>SELECTED_BANK</ContainerName>");after=Container.Replace(after,"<ContainerName>SELECTED_BANK</ContainerName>");}
+   if(prior!=after)throw new Exception("Audio relocation changed unrelated sound data "+id);
+  }
+  return new Result{Bytes=output,Changed=changed.Count};
+ }
+}
+'@
+}
 function RedirectAudioContainers([byte[]]$bytes,[string[]]$banks){
  if(-not $banks.Count){return [pscustomobject]@{Bytes=$bytes;Changed=0}}
- $map=@{};foreach($bank in $banks){if($bank -notmatch '^[a-zA-Z0-9_]+\.awc$'){throw 'Invalid native audio bank name'};$name=[IO.Path]::GetFileNameWithoutExtension($bank);$map[[CodeWalker.GameFiles.JenkHash]::GenHash('weapons_player/'+$name)]=[CodeWalker.GameFiles.JenkHash]::GenHash('resident/'+$name)}
- $rel=[CodeWalker.GameFiles.RelFile]::new();$rel.Load([byte[]]$bytes.Clone(),$null);$before=@{};$changed=[Collections.Generic.HashSet[uint]]::new()
- foreach($node in $rel.RelDatas){
-  $id=[uint]$node.NameHash.Hash;$sb=[Text.StringBuilder]::new();$node.WriteXml($sb,0);$before[$id]=$sb.ToString()
-  if($node.PSObject.Properties['ContainerName'] -and $map.ContainsKey([uint]$node.ContainerName.Hash)){$node.ContainerName=[CodeWalker.GameFiles.MetaHash]::new([uint]$map[[uint]$node.ContainerName.Hash]);[void]$changed.Add($id)}
- }
- if(-not $changed.Count){return [pscustomobject]@{Bytes=$bytes;Changed=0}}
- $output=$rel.Save();$check=[CodeWalker.GameFiles.RelFile]::new();$check.Load($output,$null)
- if($check.RelDatas.Length -ne $before.Count){throw 'Audio relocation changed routing node count'}
- foreach($node in $check.RelDatas){$id=[uint]$node.NameHash.Hash;$prior=$before[$id];$sb=[Text.StringBuilder]::new();$node.WriteXml($sb,0);$after=$sb.ToString()
-  if($changed.Contains($id)){$prior=[regex]::Replace($prior,'(?s)<ContainerName>.*?</ContainerName>','<ContainerName>SELECTED_BANK</ContainerName>');$after=[regex]::Replace($after,'(?s)<ContainerName>.*?</ContainerName>','<ContainerName>SELECTED_BANK</ContainerName>')}
-  if($prior -cne $after){throw "Audio relocation changed unrelated sound data $id"}
- }
- [pscustomobject]@{Bytes=$output;Changed=$changed.Count}
+ InitializeAudioRoutingCodec
+ $result=[MghAudioRouting]::Redirect($bytes,$banks)
+ return [pscustomobject]@{Bytes=$result.Bytes;Changed=$result.Changed}
 }
 function RemoveRootAudioBanks([string]$file,[string]$name,[string[]]$banks){
  if(-not $banks.Count){return}
@@ -65,6 +112,20 @@ function NormalizeAwcEnvelope([byte[]]$bytes,[string]$name){
  return ,$plain
 }
 function MergeSubsetAudioBank([byte[]]$source,[byte[]]$target,[string]$name){
+ $cacheFile=$null;$cacheMeta=$null;$cacheKey=$null
+ try{
+  $cacheDir=Join-Path (BridgeHome) 'Data\AudioMergeCache'
+  $policy=(FileHash (Join-Path $PSScriptRoot 'Audio.ps1'))+'|'+(FileHash (Join-Path $PSScriptRoot 'Core.ps1'))+'|'+(FileHash ([MiamiGraphics.Core.Services.GunSounds.AwcWaveReplacer].Assembly.Location))
+  $cacheKey=BytesHash ([Text.Encoding]::UTF8.GetBytes('1|'+$name+'|'+(BytesHash $source)+'|'+(BytesHash $target)+'|'+$policy))
+  $cacheFile=Join-Path $cacheDir ($cacheKey+'.bin');$cacheMeta=Join-Path $cacheDir ($cacheKey+'.json')
+  if((Test-Path -LiteralPath $cacheFile) -and (Test-Path -LiteralPath $cacheMeta)){
+   $meta=Get-Content -LiteralPath $cacheMeta -Raw|ConvertFrom-Json
+   if($meta.Key -ne $cacheKey -or $meta.Bytes -le 0 -or $meta.Bytes -gt 64MB -or (Get-Item -LiteralPath $cacheFile).Length -ne $meta.Bytes){throw 'Invalid audio merge cache size'}
+   $cached=[IO.File]::ReadAllBytes($cacheFile)
+   if((BytesHash $cached) -ne $meta.Hash){throw 'Audio merge cache checksum mismatch'}
+   return [pscustomobject]@{Bytes=$cached;SourceStreams=$meta.SourceStreams;TargetStreams=$meta.TargetStreams;Replaced=$meta.Replaced;PreservedExtra=$meta.PreservedExtra}
+  }
+ }catch{Write-Host 'Кэш объединения звука недоступен: выполняю полную проверку банка.' -ForegroundColor Yellow}
  $a=[MiamiGraphics.Core.Services.GunSounds.AwcWaveReplacer]::Load($source,$name)
  $b=[MiamiGraphics.Core.Services.GunSounds.AwcWaveReplacer]::Load($target,$name)
  if($a.MultiChannelFlag -or $b.MultiChannelFlag -or $a.SingleChannelEncryptFlag -or $b.SingleChannelEncryptFlag){return $null}
@@ -84,7 +145,23 @@ function MergeSubsetAudioBank([byte[]]$source,[byte[]]$target,[string]$name){
  $actual=AwcStreamFingerprints $bytes $verified
  if($actual.Count -ne $expected.Count){throw "AWC: изменилось число дорожек при переносе $name"}
  foreach($id in $expected.Keys){if($actual[$id] -ne $expected[$id]){throw "AWC: изменились исходные блоки звука $name/$id"}}
- [pscustomobject]@{Bytes=$bytes;SourceStreams=$a.StreamCount;TargetStreams=$b.StreamCount;Replaced=$replaced;PreservedExtra=($b.StreamCount-$a.StreamCount)}
+ $result=[pscustomobject]@{Bytes=$bytes;SourceStreams=$a.StreamCount;TargetStreams=$b.StreamCount;Replaced=$replaced;PreservedExtra=($b.StreamCount-$a.StreamCount)}
+ if($cacheFile -and $cacheMeta -and $bytes.Length -le 64MB){
+  $temporary=$cacheFile+'.new-'+[guid]::NewGuid().ToString('N')
+  try{
+   [void][IO.Directory]::CreateDirectory($cacheDir)
+   [IO.File]::WriteAllBytes($temporary,$bytes);[IO.File]::Move($temporary,$cacheFile,$true)
+   SaveJson ([pscustomobject]@{Key=$cacheKey;Bytes=$bytes.Length;Hash=(BytesHash $bytes);SourceStreams=$result.SourceStreams;TargetStreams=$result.TargetStreams;Replaced=$result.Replaced;PreservedExtra=$result.PreservedExtra}) $cacheMeta
+   # Retain at most eight results / 128 MiB. Never touch originals or other caches.
+   $total=0L;$count=0
+   foreach($entry in @(Get-ChildItem -LiteralPath $cacheDir -File -Filter '*.bin'|Where-Object {$_.BaseName -match '^[A-Fa-f0-9]{64}$' -and -not($_.Attributes -band [IO.FileAttributes]::ReparsePoint)}|Sort-Object LastWriteTimeUtc -Descending)){
+    $count++;$total+=$entry.Length
+    if($count -gt 8 -or $total -gt 128MB){[IO.File]::Delete($entry.FullName);[IO.File]::Delete([IO.Path]::ChangeExtension($entry.FullName,'.json'))}
+   }
+  }catch{Write-Host 'Кэш объединения звука не сохранён. Проверенный банк готов.' -ForegroundColor Yellow}
+  finally{try{if(Test-Path -LiteralPath $temporary){[IO.File]::Delete($temporary)}}catch{}}
+ }
+ return $result
 }
 function ReadCompatibleAudioPack($sourceFile,$targetFile,$archiveName){
  $sourceHash=FileHash $sourceFile;$targetHash=FileHash $targetFile
