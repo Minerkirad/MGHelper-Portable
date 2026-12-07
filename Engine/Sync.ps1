@@ -51,7 +51,7 @@ try{
  [IO.File]::WriteAllText($tempProbe,'ok');[IO.File]::Delete($tempProbe)
  $env:TEMP=$privateTemp;$env:TMP=$privateTemp
  Start-Transcript -LiteralPath (Join-Path $run 'console.log')|Out-Null;$transcribing=$true
- if($script:BridgeEngineRevision -ne '2026.12.06-preflight.1'){throw 'Неполное обновление Engine: Sync.ps1 и Core.ps1 из разных выпусков. Замени всю папку Engine из ZIP, сохранив свою Data.'}
+ if($script:BridgeEngineRevision -ne '2026.12.07-launchers.1'){throw 'Неполное обновление Engine: Sync.ps1 и Core.ps1 из разных выпусков. Замени всю папку Engine из ZIP, сохранив свою Data.'}
  $engineInfo=[pscustomobject]@{Revision=$script:BridgeEngineRevision;Directory=$PSScriptRoot;CoreHash=(Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'Core.ps1') -Algorithm SHA256).Hash;ProcessId=$PID;PowerShell=$PSVersionTable.PSVersion.ToString()}
  SaveJson $engineInfo (Join-Path $run 'engine-info.json')
  Write-Host "Движок MGHelper: $($engineInfo.Revision). Engine: $PSScriptRoot"
@@ -161,8 +161,7 @@ try{
  $roProbe=$seed[0].RelativePath
  $roCandidates=@(Get-PSDrive -PSProvider FileSystem|ForEach-Object {Join-Path $_.Root 'Games\MAJESTIC_GTA\Russia Online'})
  $roCandidates=@($localPaths.RussiaOnline)+@($knownFolders.Targets)+$roCandidates
- $launcherPaths=Join-Path $env:APPDATA 'majestic-launcher\Multiplayer\majestic.json'
- if(Test-Path -LiteralPath $launcherPaths){try{$launcherSettings=Get-Content -LiteralPath $launcherPaths -Raw|ConvertFrom-Json;if($launcherSettings.gtapath){$roCandidates=@($launcherSettings.gtapath)+$roCandidates}}catch{}}
+ $roCandidates=@([ReduxBridgeDiscovery.Finder]::LauncherTargets($env:APPDATA))+$roCandidates
  $RussiaOnline=ChoosePath $RussiaOnline $config.RussiaOnline $roCandidates $roProbe 'Папка Russia Online'
  if($Mode -eq 'Apply'){
   Write-Host "PREFLIGHT`tПроверяем свободное место и доступ к файлам..."
@@ -676,7 +675,7 @@ if($bellParts.Count){
  $compRows.Add([pscustomobject]@{Компонент='Вода (water.xml)';Состояние=$(if($null -eq $waterInfo){'Не выбрано'}elseif($waterInfo.Status -eq 'Transfer'){'Переносится'}elseif($waterInfo.Status -eq 'Already'){'Уже совпадает'}else{'Не выбрано'});Перенос=$(if($waterInfo -and $waterInfo.Status -eq 'Transfer'){1}else{0});Совпадает=$(if($waterInfo -and $waterInfo.Status -eq 'Already'){1}else{0});Отмена=0;Пропуск=0;НеПоддержано=0})
  $limits=@(
   [pscustomobject]@{Компонент='Собственные объекты карты РО (урны, контейнеры, объекты)';Состояние='Не поддерживается';Перенос=0;Совпадает=0;Отмена=0;Пропуск=0;НеПоддержано=1},
-  [pscustomobject]@{Компонент='Коллизии, AI, оружейная механика, тени, броня, арена, трассеры';Состояние='Не поддерживается';Перенос=0;Совпадает=0;Отмена=0;Пропуск=0;НеПоддержано=1}
+  [pscustomobject]@{Компонент='Коллизии, AI, оружейная механика, тени, арена, трассеры';Состояние='Не поддерживается';Перенос=0;Совпадает=0;Отмена=0;Пропуск=0;НеПоддержано=1}
  )
  # Render a concise per-selection summary after collecting coverage below.
  $script:reportLimits=@($compRows|Where-Object {$_.НеПоддержано -gt 0}).Count + $limits.Count + (@($audioPacks|ForEach-Object {$_.Unsupported}) | Measure-Object -Sum).Sum
@@ -715,10 +714,10 @@ if($bellParts.Count){
  $preparedPaths=@(foreach($arc in $desired.Keys){foreach($path in $desired[$arc].Keys){$path}})+@($overlays|Where-Object {$null -ne $_.Bytes}|ForEach-Object Path)
  if($recipe -and $recipe.recipe.settings){
   foreach($setting in $recipe.recipe.settings.PSObject.Properties){
+   if($setting.Name -eq 'armor.source'){continue}
    if(-not (RecipeSettingEnabled $setting.Value)){continue}
    $pattern=$coverage[$setting.Name];$evidence=@();$status='NeedsROAdaptation'
-   if($setting.Name -eq 'armor.source'){$status='SkippedByUserRequest'}
-   elseif(@($recipeState.Skipped) -contains $setting.Name){$status='SkippedByMiamiSource'}
+   if(@($recipeState.Skipped) -contains $setting.Name){$status='SkippedByMiamiSource'}
    elseif($pattern){$evidence=@($preparedPaths|Where-Object {$_ -match $pattern}|Sort-Object -Unique);if($evidence.Count){$status='FilesPreparedRuntimeUnverified'}}
    if(ConfirmedParticleSetting $setting.Name $effectReport){$status='ParticleRulesVerifiedRuntimeUnverified'}
    $recipeCoverage.Add([pscustomobject]@{Setting=$setting.Name;Status=$status;Paths=$evidence})
@@ -726,12 +725,13 @@ if($bellParts.Count){
  }
  $handledPaths=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase);foreach($detail in $details){if($detail.Action -notlike 'Skipped*'){[void]$handledPaths.Add($detail.Path)}}
  $sourceCoverage=@(foreach($row in $rows){
+  if((IsArmorEntry $row.Path) -or (IsMajesticOnly $row.Path)){continue}
   $path=$row.Path;$handled=$handledPaths.Contains($path)
   if($path.StartsWith('common/')){$handled=$handled -or $desired['common.rpf'].ContainsKey($path.Substring(7))}
   if($path.StartsWith('x64/data/')){$handled=$handled -or $desired['x64a.rpf'].ContainsKey($path.Substring(4))}
   if($path -eq 'common/data/terraintessellation.xml'){$handled=$handled -or $desired['x64a.rpf'].ContainsKey('data/terraintessellation.xml')}
   foreach($overlay in $overlays){if($overlay.Bytes -and $path.StartsWith($overlay.Path+'/')){$handled=$true}}
-  $reason=if(IsArmorEntry $path){'IgnoredArmorSkin'}elseif(IsMajesticOnly $path){'IgnoredMajesticOnly'}elseif($handled){'Planned'}elseif($path -match 'common/data/ai/[^/]*weapon[^/]*.meta$'){'Visual records merged where names exist in RO; see visual-effects.json'}elseif($path -match '.(ydr|ydd|ybn|ytyp|ymf)$'){'World/model adaptation required'}elseif($path -eq 'content.xml'){'RO loader metadata retained; source manifest is not interchangeable'}else{'No verified RO route'}
+  $reason=if($handled){'Planned'}elseif($path -match 'common/data/ai/[^/]*weapon[^/]*.meta$'){'Visual records merged where names exist in RO; see visual-effects.json'}elseif($path -match '.(ydr|ydd|ybn|ytyp|ymf)$'){'World/model adaptation required'}elseif($path -eq 'content.xml'){'RO loader metadata retained; source manifest is not interchangeable'}else{'No verified RO route'}
   [pscustomobject]@{Path=$path;SourceStatus=$row.Status;Planned=$handled;Reason=$reason}
  })
  SaveJson $sourceCoverage (Join-Path $run 'source-coverage.json')

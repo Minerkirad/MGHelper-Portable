@@ -1,4 +1,4 @@
-$script:BridgeEngineRevision='2026.12.06-preflight.1'
+$script:BridgeEngineRevision='2026.12.07-launchers.1'
 function BridgeHome {
  if((Split-Path $PSScriptRoot -Leaf) -eq 'Engine'){return Split-Path $PSScriptRoot -Parent}
  return $PSScriptRoot
@@ -11,9 +11,30 @@ function ResourceBody([byte[]]$raw){
 }
 $ErrorActionPreference='Stop'
 function SaveJson($value,$path){
+ $path=[IO.Path]::GetFullPath($path)
  $tmp=$path+'.new-'+[guid]::NewGuid().ToString('N')
- [IO.File]::WriteAllText($tmp,($value|ConvertTo-Json -Depth 30),[Text.UTF8Encoding]::new($false))
- [IO.File]::Move($tmp,$path,$true)
+ $attributes=$null;$changed=$false
+ try{
+  [IO.File]::WriteAllText($tmp,($value|ConvertTo-Json -Depth 30),[Text.UTF8Encoding]::new($false))
+  if([IO.File]::Exists($path)){
+   $attributes=[IO.File]::GetAttributes($path)
+   if($attributes -band [IO.FileAttributes]::ReadOnly){
+    [IO.File]::SetAttributes($path,($attributes -band (-bnot [IO.FileAttributes]::ReadOnly)));$changed=$true
+   }
+  }
+  for($attempt=0;;$attempt++){
+   try{[IO.File]::Move($tmp,$path,$true);break}catch{
+    $code=$_.Exception.GetBaseException().HResult -band 0xffff
+    if($attempt -ge 4 -or $code -notin @(5,32,33)){throw}
+    Start-Sleep -Milliseconds 150
+   }
+  }
+ }catch{
+  throw "Не удалось сохранить JSON: $path. Закрой программы, использующие этот файл, и проверь доступ к папке. Причина: $($_.Exception.GetBaseException().Message)"
+ }finally{
+  if($changed -and [IO.File]::Exists($path)){[IO.File]::SetAttributes($path,$attributes)}
+  if([IO.File]::Exists($tmp)){[IO.File]::Delete($tmp)}
+ }
 }
 function EnableStableHashRoot([string]$root){
  if(-not $root){return}
@@ -71,12 +92,12 @@ function RememberKnownHashes($targets,$targetsFile){
  }catch{Write-Host "Не удалось записать известные хеши в targets.json: $($_.Exception.Message)" -ForegroundColor Yellow}
 }
 function AssertStopped {
- $procs=@(Get-Process -ErrorAction SilentlyContinue|Where-Object ProcessName -match '(?i)^GTA(?:5|V)|majestic|^Miami(?: Graphics|Graphics)?$')
+ $procs=@(Get-Process -ErrorAction SilentlyContinue|Where-Object ProcessName -match '(?i)^GTA(?:5|V)|majestic|^RussiaOnline$|^Miami(?: Graphics|Graphics)?$')
  $game=@($procs|Where-Object ProcessName -match '(?i)^GTA(?:5|V)')
  if($game.Count){throw 'Закрой игру GTA и запусти батник ещё раз.'}
- $launcher=@($procs|Where-Object ProcessName -match '(?i)majestic')
+ $launcher=@($procs|Where-Object ProcessName -match '(?i)majestic|^RussiaOnline$')
  if($launcher.Count){
-  throw 'Закрой игру и Majestic Launcher полностью, включая трей, и запусти батник ещё раз.'
+  throw 'Закрой игру, Majestic Launcher и Россия Онлайн (RussiaOnline) полностью, включая трей, и запусти батник ещё раз.'
  }
  if(@($procs|Where-Object ProcessName -match '(?i)^Miami(?: Graphics|Graphics)?$').Count){throw 'Закрой Miami Graphics полностью, включая трей, затем повтори установку.'}
 }

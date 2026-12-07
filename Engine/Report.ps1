@@ -20,7 +20,7 @@ function WriteSourceCoverageSummary($coverage,$run){
  return $gaps.Count
 }
 function WriteSelectionSummary($coverage,$selections,$run){
- $rows=@($coverage);$particles=@($rows|Where-Object Status -eq 'ParticleRulesVerifiedRuntimeUnverified');$files=@($rows|Where-Object Status -eq 'FilesPreparedRuntimeUnverified');$gaps=@($rows|Where-Object Status -notin @('ParticleRulesVerifiedRuntimeUnverified','FilesPreparedRuntimeUnverified'))
+ $rows=@($coverage|Where-Object {$_.Setting -ne 'armor.source' -and $_.Status -ne 'SkippedByUserRequest'});$particles=@($rows|Where-Object Status -eq 'ParticleRulesVerifiedRuntimeUnverified');$files=@($rows|Where-Object Status -eq 'FilesPreparedRuntimeUnverified');$gaps=@($rows|Where-Object Status -notin @('ParticleRulesVerifiedRuntimeUnverified','FilesPreparedRuntimeUnverified'))
  Write-Host ('Выбранных настроек: '+$rows.Count+'. Правила частиц проверены: '+$particles.Count+'. Файлы подготовлены: '+$files.Count+'. Требуют внимания: '+$gaps.Count+'.') -ForegroundColor Cyan
  foreach($gap in $gaps){$reason=if($gap.Status -eq 'SkippedByMiamiSource'){'пропущено самим Miami'}else{'нужна адаптация под РО'};Write-Host ('  • '+(SettingLabel $gap.Setting)+' — '+$reason) -ForegroundColor Yellow}
  $text=[Collections.Generic.List[string]]::new();$text.Add('ПРОВЕРКА ТЕКУЩЕЙ СБОРКИ');$text.Add('Проверка файлов и правил не подтверждает отображение в игре.');$text.Add('')
